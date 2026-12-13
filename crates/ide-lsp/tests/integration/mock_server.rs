@@ -586,6 +586,50 @@ async fn project_reload_reimports_on_jdtls_and_java_analyzer() {
     }
 }
 
+/// External Libraries lists the Gradle jars java-analyzer resolved (BOM-managed versions the
+/// build scripts don't name), without starting it, and reloads when its import ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn imported_classpaths_come_from_a_running_java_analyzer_and_its_import_end_announces_them() {
+    let h = harness_for("java", "java", &[("java-analyzer", incremental_caps())], &[]);
+    std::fs::write(h.root.join("build.gradle"), "").unwrap();
+    let jar = "/g/caches/modules-2/files-2.1/org.springframework.boot/spring-boot-starter/3.4.6/ab/spring-boot-starter-3.4.6.jar";
+    let s = h.launcher.state("java-analyzer");
+    s.respond(
+        "java-analyzer/projectClasspath",
+        json!({ "classPaths": ["/p/build/classes/java/main", jar], "modulePaths": [] }),
+    );
+    let cancel = ide_core::CancellationToken::new();
+    let modules = [h.root.clone()];
+
+    assert!(h.mgr.java_imported_classpaths(&modules, &cancel).await.is_empty());
+    assert!(h.statuses("java-analyzer").is_empty(), "nothing started the server");
+
+    h.open("Main.java", "class Main {}");
+    h.wait_status("java-analyzer", ServerStatus::Ready).await;
+    assert_eq!(
+        h.mgr.java_imported_classpaths(&modules, &cancel).await,
+        [PathBuf::from(jar), PathBuf::from("/p/build/classes/java/main")]
+    );
+    assert_eq!(s.requested("java-analyzer/projectClasspath")[0]["scope"], "test");
+
+    let epoch = h.mgr.java_classpath_epoch();
+    let announced = || {
+        h.events
+            .lock()
+            .iter()
+            .filter(|e| matches!(e, IdeEvent::LspRefresh { kind: LspRefreshKind::JavaClasspath, .. }))
+            .count()
+    };
+    s.peer().notify("$/progress", json!({ "token": "java-analyzer/load", "value": { "kind": "end" } })).unwrap();
+    eventually(|| announced() == 1).await;
+    assert!(h.mgr.java_classpath_epoch() > epoch);
+    // Other progress doesn't.
+    s.peer().notify("$/progress", json!({ "token": "java-analyzer/index", "value": { "kind": "end" } })).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(announced(), 1);
+    h.mgr.shutdown_all().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn generated_maven_sources_reach_a_java_server_that_does_not_import_them() {
     let h = harness_for("java", "java", &[("java-analyzer", incremental_caps())], &[]);

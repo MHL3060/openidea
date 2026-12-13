@@ -152,6 +152,9 @@ impl ClientHandler {
     }
 
     fn progress(&self, mgr: &LspManager, params: Value) {
+        if params["token"].as_str() == Some(crate::java_project::IMPORT_PROGRESS) && params["value"]["kind"] == "end" {
+            mgr.java_classpath_changed(&self.server);
+        }
         if let Some(token) = params["token"].as_str() {
             if let Some(id) = token.strip_prefix(crate::server::REQUEST_PROGRESS_PREFIX) {
                 if let (Ok(id), Ok(update)) = (id.parse::<u32>(), serde_json::from_value(params["value"].clone())) {

@@ -324,14 +324,18 @@ pub async fn sdk_php_composer_install(
     .await
 }
 
+/// The dependency groups of the build models, with the folders of their Gradle projects:
+/// what jdtls resolved for those ([`imported_gradle_libraries`]) adds BOM-managed and
+/// transitive dependencies that no Dependency Analyzer report covers.
 fn build_libraries(
     root: &std::path::Path,
     cache: &std::path::Path,
     config: &std::path::Path,
     settings: ide_core::settings::Settings,
     cancel: &ide_core::CancellationToken,
-) -> Vec<ide_sdk::libraries::LibraryGroup> {
+) -> (Vec<ide_sdk::libraries::LibraryGroup>, Vec<std::path::PathBuf>) {
     let mut groups = Vec::new();
+    let mut gradle_modules = Vec::new();
     // Dependency Analyzer stores reports in each member's cache. Each member may
     // also use its own Gradle home and Maven repository.
     for scope in super::build::workspace::scopes_in(root, cache, config, settings).unwrap_or_default() {
@@ -339,6 +343,13 @@ fn build_libraries(
             break;
         }
         let model = super::build::load(&scope.root, &scope.cache, &scope.settings);
+        gradle_modules.extend(
+            model
+                .gradle
+                .iter()
+                .flat_map(|g| &g.projects)
+                .map(|p| if p.dir.is_empty() { scope.root.clone() } else { scope.root.join(&p.dir) }),
+        );
         let deps: Vec<_> = ide_build::dependency_coordinates(&scope.root, &model, &scope.cache)
             .into_iter()
             .map(|c| ide_sdk::libraries::BuildDependency {
@@ -353,7 +364,23 @@ fn build_libraries(
         }
         groups.extend(ide_sdk::libraries::dependency_groups(&scope.root, &scope.settings, &deps));
     }
-    ide_sdk::libraries::merge_groups(groups)
+    gradle_modules.sort();
+    gradle_modules.dedup();
+    (ide_sdk::libraries::merge_groups(groups), gradle_modules)
+}
+
+/// The Gradle-cache jars on the classpaths a jdtls that already imported the project resolved
+/// for `modules`. Starts nothing: before the import, External Libraries reloads once it ends.
+async fn imported_gradle_libraries(
+    lsp: &ide_lsp::LspManager,
+    modules: &[std::path::PathBuf],
+    cancel: &ide_core::CancellationToken,
+) -> Vec<ide_sdk::libraries::LibraryGroup> {
+    if modules.is_empty() {
+        return Vec::new();
+    }
+    let classpath = lsp.java_imported_classpaths(modules, cancel).await;
+    ide_sdk::libraries::gradle_cache_libraries(&classpath)
 }
 
 /// SDK / library source folders shown under "External Libraries" in the Project view,
@@ -385,16 +412,25 @@ pub async fn sdk_project_libraries(
     };
     let container = container_python::library_group(host, &root, &settings);
     let settings_key = serde_json::to_string(&(&settings.languages, &settings.project_structure)).unwrap_or_default();
+    let classpath_key = format!("{settings_key}\n{}", project.lsp.java_classpath_epoch());
+    let lsp = project.lsp.clone();
     let result = project
         .libraries_flight
         .run(
-            // A scan with other excluded folders is never joined.
-            |epoch| (epoch, settings_key.clone(), exclusions),
+            // A scan with other excluded folders, or one started before a Java import, is never joined.
+            |epoch| (epoch, classpath_key.clone(), exclusions),
             &cancel,
             on_groups,
             |leader_cancel, fanout| {
-                let (root, cache, settings, container, config, matcher) =
-                    (root.clone(), cache.clone(), settings.clone(), container.clone(), config.clone(), matcher.clone());
+                let (root, cache, settings, container, config, matcher, lsp) = (
+                    root.clone(),
+                    cache.clone(),
+                    settings.clone(),
+                    container.clone(),
+                    config.clone(),
+                    matcher.clone(),
+                    lsp.clone(),
+                );
                 async move {
                     let libraries = {
                         let (root, settings, cancel, on_groups) =
@@ -420,16 +456,27 @@ pub async fn sdk_project_libraries(
                     };
                     let dependencies = {
                         let cancel = leader_cancel.clone();
-                        tokio::task::spawn_blocking(move || {
-                            if cancel.is_cancelled() {
-                                return Vec::new();
+                        async move {
+                            let (groups, gradle_modules) = {
+                                let (cancel, fanout) = (cancel.clone(), fanout.clone());
+                                tokio::task::spawn_blocking(move || {
+                                    if cancel.is_cancelled() {
+                                        return (Vec::new(), Vec::new());
+                                    }
+                                    let built = build_libraries(&root, &cache, &config, settings, &cancel);
+                                    if !cancel.is_cancelled() {
+                                        let _ = fanout.send(built.0.clone());
+                                    }
+                                    built
+                                })
+                                .await?
+                            };
+                            let imported = imported_gradle_libraries(&lsp, &gradle_modules, &cancel).await;
+                            if !cancel.is_cancelled() && !imported.is_empty() {
+                                let _ = fanout.send(imported.clone());
                             }
-                            let groups = build_libraries(&root, &cache, &config, settings, &cancel);
-                            if !cancel.is_cancelled() {
-                                let _ = fanout.send(groups.clone());
-                            }
-                            groups
-                        })
+                            Ok::<_, tokio::task::JoinError>([groups, imported].concat())
+                        }
                     };
                     let (libraries, dependencies) = tokio::join!(libraries, dependencies);
                     if leader_cancel.is_cancelled() {
@@ -681,8 +728,10 @@ mod tests {
         let member_cache = cache.join(crate::project::project_key(&member));
         std::fs::create_dir_all(&member_cache).unwrap();
         ide_build::save_gradle_report(&member, &member_cache, &build, &report).unwrap();
-        let groups = build_libraries(&root, &cache, &config, Default::default(), &ide_core::CancellationToken::new());
+        let (groups, gradle_modules) =
+            build_libraries(&root, &cache, &config, Default::default(), &ide_core::CancellationToken::new());
         assert!(groups.iter().any(|g| g.name == "Gradle: g:example:1"), "{groups:?}");
+        assert!(gradle_modules.contains(&member), "{gradle_modules:?}");
     }
 
     fn fake_venv(root: &Path, name: &str) -> PathBuf {

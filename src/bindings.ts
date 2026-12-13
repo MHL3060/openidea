@@ -13989,7 +13989,9 @@ export type LspRefreshKind = "inlayHints" | "semanticTokens" | "codeLens" |
 /**  Spring AOP markers of open documents may have changed. */
 "springAopMarkers" | 
 /**  Spring event markers of open documents may have changed. */
-"springEventMarkers";
+"springEventMarkers" | 
+/**  A jdtls import or project update ended: the classpaths it resolved may have changed. */
+"javaClasspath";
 
 export type MainToolbarSettings = {
 	left?: string[],

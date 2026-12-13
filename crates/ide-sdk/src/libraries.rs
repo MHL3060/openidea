@@ -1137,6 +1137,31 @@ fn dependency_library(
     )
 }
 
+/// The `Gradle: g:a:v` groups of the jars in Gradle's module cache among `classpath`, the
+/// entries a language server resolved (`…/modules-2/files-2.1/<group>/<artifact>/<version>/<hash>/<jar>`).
+/// They carry the versions a BOM or a conflict resolution selected, which build scripts don't name.
+pub fn gradle_cache_libraries(classpath: &[PathBuf]) -> Vec<LibraryGroup> {
+    let mut groups: Vec<LibraryGroup> = classpath.iter().filter_map(|jar| gradle_cache_library(jar)).collect();
+    groups.sort_by(|a, b| a.name.cmp(&b.name));
+    merge_groups(groups)
+}
+
+fn gradle_cache_library(jar: &Path) -> Option<LibraryGroup> {
+    let parts: Vec<String> = jar.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let at = parts.windows(2).rposition(|w| w[0] == "modules-2" && w[1] == "files-2.1")? + 2;
+    let [group_id, artifact, version, _hash, file] = parts.get(at..)? else { return None };
+    let d =
+        BuildDependency { gradle: true, group: group_id.clone(), artifact: artifact.clone(), version: version.clone() };
+    if !valid_coordinate(&d) || !file.ends_with(".jar") || !file.starts_with(&format!("{artifact}-{version}")) {
+        return None;
+    }
+    group(
+        format!("Gradle: {}:{}:{}", d.group, d.artifact, d.version),
+        "gradle",
+        vec![LibraryRoot { name: file.clone(), path: ide_vfs::archive_root(jar).into() }],
+    )
+}
+
 /// The `.toml` of a version catalog published as `group:artifact:version` (Gradle's
 /// `version-catalog` plugin) that a build imports with `from("…")`: from Gradle's cache, else
 /// the local Maven repository. `None` until a build has downloaded it.
@@ -2286,6 +2311,33 @@ mod go_cache_tests {
         assert_eq!(groups.len(), 1, "{groups:?}");
         assert_eq!(groups[0].name, "Gradle: com.acme:lib:1.0");
         assert_eq!(groups[0].roots[0].name, "lib-1.0.jar");
+    }
+
+    #[test]
+    fn lists_the_gradle_cache_jars_of_a_resolved_classpath() {
+        let cache = Path::new("/home/u/.gradle/caches/modules-2/files-2.1");
+        let starter =
+            cache.join("org.springframework.boot/spring-boot-starter/3.4.6/ab12/spring-boot-starter-3.4.6.jar");
+        let classpath = vec![
+            starter.clone(),
+            // A BOM-managed transitive dependency, listed by two modules.
+            cache.join("org.yaml/snakeyaml/2.3/cd34/snakeyaml-2.3.jar"),
+            cache.join("org.yaml/snakeyaml/2.3/cd34/snakeyaml-2.3.jar"),
+            // Not dependency jars of the Gradle cache.
+            PathBuf::from("/p/app/build/classes/java/main"),
+            PathBuf::from("/home/u/.m2/repository/g/a/1/a-1.jar"),
+            cache.join("org.acme/lib/1.0/ef56/other-1.0.jar"),
+            cache.join("org.acme/lib/1.0/lib-1.0.jar"),
+        ];
+        let groups = gradle_cache_libraries(&classpath);
+        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Gradle: org.springframework.boot:spring-boot-starter:3.4.6", "Gradle: org.yaml:snakeyaml:2.3"]
+        );
+        assert!(groups.iter().all(|g| g.kind == "gradle" && g.roots.len() == 1));
+        assert_eq!(groups[0].roots[0].name, "spring-boot-starter-3.4.6.jar");
+        assert_eq!(groups[0].roots[0].path.0, ide_vfs::archive_root(&starter));
     }
 
     #[test]

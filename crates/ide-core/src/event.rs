@@ -524,6 +524,8 @@ pub enum LspRefreshKind {
     SpringAopMarkers,
     /// Spring event markers of open documents may have changed.
     SpringEventMarkers,
+    /// A jdtls import or project update ended: the classpaths it resolved may have changed.
+    JavaClasspath,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
