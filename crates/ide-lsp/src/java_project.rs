@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// `{ uri, scope: "runtime" | "test" }` → `{ projectRoot, classPaths, modulePaths, jdkHome }`.
-const CLASSPATH: &str = "java-analyzer/projectClasspath";
+pub(crate) const CLASSPATH: &str = "java-analyzer/projectClasspath";
 const CLASS_FILE: &str = "java-analyzer/classFile";
 const SOURCE_ORIGIN: &str = "java-analyzer/sourceOrigin";
 const ATTACH_SOURCES: &str = "java-analyzer/attachSources";
@@ -408,7 +408,7 @@ fn disk_class_params(path: &Path, name: &str) -> Value {
 }
 
 /// `None` for a `null` answer (the server has no module for the path).
-fn parse(v: &Value) -> Option<ServerClasspath> {
+pub(crate) fn parse(v: &Value) -> Option<ServerClasspath> {
     if v.is_null() {
         return None;
     }
@@ -435,6 +435,9 @@ fn binary(server: &Server) -> PathBuf {
 
 /// Whether the server tells when it imported the project. java-analyzer, which a user may
 /// configure under jdtls' name, does not.
+/// The progress token java-analyzer reports its Maven / Gradle import under.
+pub(crate) const IMPORT_PROGRESS: &str = "java-analyzer/load";
+
 pub(crate) fn reports_import(server: &Server) -> bool {
     server.name == JDTLS && !is_java_analyzer(&binary(server))
 }

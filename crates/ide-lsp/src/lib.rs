@@ -93,7 +93,7 @@ use serde_json::{Value, json};
 use server::{Conn, Running, Server};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use text::{DocText, Encoding};
@@ -466,6 +466,8 @@ pub struct LspManager {
     jdtls_workspace: Mutex<JdtlsWorkspace>,
     java_build_coordinator: RwLock<Arc<JavaBuildCoordinator>>,
     reconfigure_lock: tokio::sync::Mutex<()>,
+    /// Bumped when a jdtls import or project update ends: the classpaths it resolved may differ.
+    java_classpath_epoch: AtomicU64,
     shutting_down: AtomicBool,
     execution_allowed: AtomicBool,
     java_usages_warned: AtomicBool,
@@ -821,6 +823,7 @@ impl LspManager {
             jdtls_workspace: Mutex::new(Default::default()),
             java_build_coordinator: RwLock::new(Arc::default()),
             reconfigure_lock: tokio::sync::Mutex::new(()),
+            java_classpath_epoch: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             execution_allowed: AtomicBool::new(true),
             java_usages_warned: AtomicBool::new(false),

@@ -713,6 +713,7 @@ impl LspManager {
         // Files opened before this import never rebind to the imported project on the
         // server side; reopen them so their changes and diagnostics flow again.
         self.rebind_java_documents(&server, generation);
+        self.java_classpath_changed(&server);
         let mgr = self.clone();
         self.runtime.spawn(async move {
             let Some(run) = server.running_gen(generation) else { return };
@@ -755,6 +756,7 @@ impl LspManager {
     /// Attach generated Maven sources before refreshing either, so both see the new classpath.
     pub(crate) fn java_projects_updated(self: &Arc<Self>, server: Arc<Server>, generation: u64) {
         self.forget_document_symbols(None);
+        self.java_classpath_changed(&server);
         let uris: Vec<String> = self
             .docs
             .lock()
@@ -1357,6 +1359,65 @@ impl LspManager {
             .jdtls_project_command(path, "java.project.getClasspaths", vec![json!(uri), json!(options)], cancel)
             .await?;
         Ok(parse_classpaths(&v))
+    }
+
+    /// Changes with every jdtls import or project update that ends ([`LspRefreshKind::JavaClasspath`]).
+    pub fn java_classpath_epoch(&self) -> u64 {
+        self.java_classpath_epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn java_classpath_changed(&self, server: &Server) {
+        self.java_classpath_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.sink().emit(ide_core::IdeEvent::LspRefresh { server: server.id, kind: LspRefreshKind::JavaClasspath });
+    }
+
+    /// The classpath entries (test scope, which includes the main one) that the running Java
+    /// server of each of `modules` resolved: jdtls once it imported the project, else
+    /// java-analyzer. Never starts a server or waits for an import, which ends with
+    /// [`LspRefreshKind::JavaClasspath`]: modules without such a server, or that it doesn't know,
+    /// add nothing.
+    pub async fn java_imported_classpaths(&self, modules: &[PathBuf], cancel: &CancellationToken) -> Vec<PathBuf> {
+        let java = LanguageId::new("java");
+        let options = json!({ "scope": "test" }).to_string();
+        let requests = modules.iter().filter_map(|module| {
+            let servers = self.servers_for(&java, module);
+            let ready_jdtls = servers.iter().find_map(|s| {
+                let run = s.running().filter(|_| s.name == SERVER)?;
+                let imported = !crate::java_project::reports_import(s) || s.java_ready(run.generation);
+                imported.then(|| (s.clone(), run))
+            });
+            let (server, run) = ready_jdtls.or_else(|| {
+                servers.iter().filter(|s| s.name != SERVER).find_map(|s| Some((s.clone(), s.running()?)))
+            })?;
+            let jdtls = server.name == SERVER;
+            let uri = crate::uri::path_to_uri_string(module);
+            let (method, params) = if jdtls {
+                (
+                    "workspace/executeCommand",
+                    json!({ "command": "java.project.getClasspaths", "arguments": [uri, options] }),
+                )
+            } else {
+                (crate::java_project::CLASSPATH, json!({ "uri": uri, "scope": "test" }))
+            };
+            Some(async move {
+                let request = run.peer.request::<Value, Value>(method, params, Some(cancel.clone()));
+                let cp = match tokio::time::timeout(COMMAND_TIMEOUT, request).await {
+                    Ok(Ok(v)) if jdtls => Some(parse_classpaths(&v)),
+                    Ok(Ok(v)) => crate::java_project::parse(&v).map(|cp| cp.classpath),
+                    Ok(Err(e)) => {
+                        tracing::debug!(server = server.name, "{method} for {}: {e}", module.display());
+                        None
+                    }
+                    Err(_) => None,
+                };
+                cp.map(|cp| cp.class_paths.into_iter().chain(cp.module_paths).collect::<Vec<_>>()).unwrap_or_default()
+            })
+        });
+        let mut out: Vec<PathBuf> =
+            futures::future::join_all(requests).await.into_iter().flatten().map(PathBuf::from).collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// The JDK home jdtls uses for the project containing `path`.

@@ -6,6 +6,7 @@ const results: LibraryGroup[][] = [];
 const streamed: LibraryGroup[][] = [];
 /** The next request never answers (discovery still running). */
 let hang = false;
+const ideEvents = new Map<string, (e: unknown) => void>();
 
 vi.mock("@tauri-apps/api/core", () => ({
   Channel: class {
@@ -27,7 +28,10 @@ vi.mock("@/platform/ipc", () => ({
   isCancelled: () => false,
   isTauri: () => true,
   nextRequestId: () => 1,
-  onIdeEvent: () => () => {},
+  onIdeEvent: (name: string, fn: (e: unknown) => void) => {
+    ideEvents.set(name, fn);
+    return () => ideEvents.delete(name);
+  },
 }));
 
 const { activate } = await import("./index");
@@ -93,6 +97,29 @@ describe("External Libraries refresh", () => {
     useProject.setState({ settings: settings(["**/scratch"]) });
     await vi.waitFor(() => expect(label()).toBe("itoa 0.8.0"));
     dispose();
+  });
+
+  it("reloads when the Java server has resolved the classpath", async () => {
+    useProject.setState({
+      project: { root: "/p", trusted: true } as ReturnType<typeof useProject.getState>["project"],
+    });
+    results.push([]);
+    const dispose = activate();
+    try {
+      const starter: LibraryGroup = {
+        name: "Gradle: org.springframework.boot:spring-boot-starter:3.4.6",
+        kind: "gradle",
+        roots: [{ name: "spring-boot-starter-3.4.6.jar", path: "/g/spring-boot-starter-3.4.6.jar!" }],
+      };
+      results.push([starter]);
+      ideEvents.get("lspRefresh")?.({ type: "lspRefresh", server: 1, kind: "semanticTokens" });
+      ideEvents.get("lspRefresh")?.({ type: "lspRefresh", server: 1, kind: "javaClasspath" });
+      await vi.waitFor(() =>
+        expect(useProjectViewRoots.getState().roots.get("externalLibraries")?.children?.[0]?.label).toBe(starter.name),
+      );
+    } finally {
+      dispose();
+    }
   });
 
   it("drops the previous project's libraries while the next project's are discovered", async () => {
